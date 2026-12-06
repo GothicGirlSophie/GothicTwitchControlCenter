@@ -164,9 +164,14 @@ GitHub: https://github.com/GothicGirlSophie
 
 Twitch: https://www.twitch.tv/gothicgirlsophie
 
+
 ## 📜 License
 
-No open-source license has been selected yet. All rights reserved by default until a license is added.
+This project is licensed under the MIT License.
+
+Copyright (c) 2026 GothicGirlSophie
+
+See the [LICENSE](LICENSE) file for details.
 
 ---
 
