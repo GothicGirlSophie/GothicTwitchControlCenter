@@ -1,6 +1,11 @@
 
-from PySide6.QtCore import Qt
+import sys
+import httpx
+
+from PySide6.QtCore import Qt, QTimer, QThread, Signal, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QApplication,
     QMainWindow,
     QWidget,
     QVBoxLayout,
@@ -11,6 +16,9 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QStackedWidget,
 )
+
+
+API_BASE_URL = "http://127.0.0.1:8000"
 
 
 STYLE = """
@@ -94,6 +102,12 @@ QLabel#Muted {
     color: #8e819b;
 }
 
+QLabel#AccountName {
+    color: #d9b5ff;
+    font-size: 14pt;
+    font-weight: bold;
+}
+
 QPushButton#ActionButton {
     background-color: #51276c;
     color: white;
@@ -121,6 +135,29 @@ QPushButton#SecondaryButton:hover {
 """
 
 
+class StatusWorker(QThread):
+    """Fetch Twitch connection status without blocking the UI."""
+
+    status_received = Signal(dict)
+    request_failed = Signal(str)
+
+    def run(self):
+        try:
+            response = httpx.get(
+                f"{API_BASE_URL}/auth/twitch/status",
+                timeout=3.0,
+            )
+
+            response.raise_for_status()
+
+            self.status_received.emit(response.json())
+
+        except httpx.HTTPError:
+            self.request_failed.emit(
+                "Backend nicht erreichbar"
+            )
+
+
 class StatusCard(QFrame):
 
     def __init__(self, title, value, description):
@@ -135,16 +172,22 @@ class StatusCard(QFrame):
         title_label = QLabel(title)
         title_label.setObjectName("CardTitle")
 
-        value_label = QLabel(value)
-        value_label.setObjectName("CardValue")
+        self.value_label = QLabel(value)
+        self.value_label.setObjectName("CardValue")
 
-        description_label = QLabel(description)
-        description_label.setObjectName("Muted")
+        self.description_label = QLabel(description)
+        self.description_label.setObjectName("Muted")
 
         layout.addWidget(title_label)
-        layout.addWidget(value_label)
-        layout.addWidget(description_label)
+        layout.addWidget(self.value_label)
+        layout.addWidget(self.description_label)
         layout.addStretch()
+
+    def set_value(self, value, description=None):
+        self.value_label.setText(value)
+
+        if description is not None:
+            self.description_label.setText(description)
 
 
 class MainWindow(QMainWindow):
@@ -161,7 +204,19 @@ class MainWindow(QMainWindow):
         self.nav_buttons = []
         self.pages = {}
 
+        self.status_worker = None
+        self.twitch_accounts = []
+
         self.setup_ui()
+
+        # Refresh account status every 5 seconds.
+        self.status_timer = QTimer(self)
+        self.status_timer.timeout.connect(
+            self.refresh_twitch_status
+        )
+        self.status_timer.start(5000)
+
+        self.refresh_twitch_status()
 
     def setup_ui(self):
 
@@ -237,7 +292,7 @@ class MainWindow(QMainWindow):
 
         layout.addStretch()
 
-        version = QLabel("VERSION 1.0.0-ALPHA.1")
+        version = QLabel("VERSION 1.0.0-ALPHA.2")
         version.setObjectName("Subtitle")
 
         layout.addWidget(version)
@@ -261,13 +316,17 @@ class MainWindow(QMainWindow):
         layout.addWidget(title)
         layout.addStretch()
 
-        status = QLabel("● SYSTEM ONLINE")
-        status.setStyleSheet("color: #80d6a0;")
+        self.backend_status_label = QLabel(
+            "● CHECKING BACKEND..."
+        )
+        self.backend_status_label.setStyleSheet(
+            "color: #d6b66e;"
+        )
 
         profile = QLabel("GothicGirlSophie")
         profile.setStyleSheet("color: #c6b5d3;")
 
-        layout.addWidget(status)
+        layout.addWidget(self.backend_status_label)
         layout.addSpacing(25)
         layout.addWidget(profile)
 
@@ -382,39 +441,66 @@ class MainWindow(QMainWindow):
         cards = QGridLayout()
         cards.setSpacing(15)
 
-        cards.addWidget(
-            StatusCard(
-                "TWITCH STATUS",
-                "OFFLINE",
-                "Warte auf Verbindung"
-            ), 0, 0
+        self.twitch_card = StatusCard(
+            "TWITCH STATUS",
+            "OFFLINE",
+            "Noch kein Account verbunden"
         )
 
-        cards.addWidget(
-            StatusCard(
-                "OBS STATUS",
-                "DISCONNECTED",
-                "OBS nicht verbunden"
-            ), 0, 1
+        self.obs_card = StatusCard(
+            "OBS STATUS",
+            "DISCONNECTED",
+            "OBS nicht verbunden"
         )
 
-        cards.addWidget(
-            StatusCard(
-                "VIEWERS",
-                "0",
-                "Aktuelle Zuschauer"
-            ), 0, 2
+        self.viewer_card = StatusCard(
+            "VIEWERS",
+            "0",
+            "Aktuelle Zuschauer"
         )
 
-        cards.addWidget(
-            StatusCard(
-                "FOLLOWERS",
-                "0",
-                "Noch keine Daten geladen"
-            ), 0, 3
+        self.follower_card = StatusCard(
+            "FOLLOWERS",
+            "0",
+            "Noch keine Daten geladen"
         )
+
+        cards.addWidget(self.twitch_card, 0, 0)
+        cards.addWidget(self.obs_card, 0, 1)
+        cards.addWidget(self.viewer_card, 0, 2)
+        cards.addWidget(self.follower_card, 0, 3)
 
         layout.addLayout(cards)
+
+        account_panel = QFrame()
+        account_panel.setObjectName("Panel")
+
+        account_layout = QVBoxLayout(account_panel)
+        account_layout.setContentsMargins(20, 20, 20, 20)
+
+        account_heading = QLabel("TWITCH ACCOUNT")
+        account_heading.setStyleSheet(
+            "font-weight: bold; color: #d8b8f2;"
+        )
+
+        self.account_name_label = QLabel(
+            "Kein Twitch-Account verbunden"
+        )
+        self.account_name_label.setObjectName("AccountName")
+
+        self.account_detail_label = QLabel(
+            "Verbinde deinen Twitch-Account, um loszulegen."
+        )
+        self.account_detail_label.setObjectName("Muted")
+
+        self.account_detail_label.setWordWrap(True)
+
+        account_layout.addWidget(account_heading)
+        account_layout.addSpacing(12)
+        account_layout.addWidget(self.account_name_label)
+        account_layout.addWidget(self.account_detail_label)
+
+        layout.addWidget(account_panel)
 
         activity_panel = QFrame()
         activity_panel.setObjectName("Panel")
@@ -444,8 +530,11 @@ class MainWindow(QMainWindow):
 
         actions = QHBoxLayout()
 
-        twitch_button = QPushButton("CONNECT TWITCH")
-        twitch_button.setObjectName("ActionButton")
+        self.twitch_button = QPushButton("CONNECT TWITCH")
+        self.twitch_button.setObjectName("ActionButton")
+        self.twitch_button.clicked.connect(
+            self.connect_twitch
+        )
 
         obs_button = QPushButton("CONNECT OBS")
         obs_button.setObjectName("SecondaryButton")
@@ -453,7 +542,7 @@ class MainWindow(QMainWindow):
         overlay_button = QPushButton("MANAGE OVERLAYS")
         overlay_button.setObjectName("SecondaryButton")
 
-        actions.addWidget(twitch_button)
+        actions.addWidget(self.twitch_button)
         actions.addWidget(obs_button)
         actions.addWidget(overlay_button)
         actions.addStretch()
@@ -461,3 +550,151 @@ class MainWindow(QMainWindow):
         layout.addLayout(actions)
 
         return page
+
+    def connect_twitch(self):
+
+        url = f"{API_BASE_URL}/auth/twitch/start"
+
+        opened = QDesktopServices.openUrl(
+            QUrl(url)
+        )
+
+        if opened:
+            self.twitch_button.setText(
+                "WAITING FOR TWITCH..."
+            )
+
+            self.account_detail_label.setText(
+                "Der Twitch-Login wurde im Browser geöffnet."
+            )
+        else:
+            self.account_detail_label.setText(
+                "Der Browser konnte nicht geöffnet werden."
+            )
+
+    def refresh_twitch_status(self):
+
+        if self.status_worker is not None:
+            if self.status_worker.isRunning():
+                return
+
+        self.status_worker = StatusWorker()
+
+        self.status_worker.status_received.connect(
+            self.update_twitch_status
+        )
+
+        self.status_worker.request_failed.connect(
+            self.handle_status_error
+        )
+
+        self.status_worker.finished.connect(
+            self.status_worker_finished
+        )
+
+        self.status_worker.start()
+
+    def status_worker_finished(self):
+
+        worker = self.status_worker
+
+        if worker is not None:
+            worker.deleteLater()
+
+        self.status_worker = None
+
+    def handle_status_error(self, message):
+
+        self.backend_status_label.setText(
+            "● BACKEND OFFLINE"
+        )
+
+        self.backend_status_label.setStyleSheet(
+            "color: #e27d7d;"
+        )
+
+        self.twitch_card.set_value(
+            "UNKNOWN",
+            "Backend nicht erreichbar"
+        )
+
+        self.account_detail_label.setText(
+            message + ". Bitte starte zuerst den FastAPI-Server."
+        )
+
+        self.twitch_button.setText("CONNECT TWITCH")
+
+    def update_twitch_status(self, data):
+
+        self.backend_status_label.setText(
+            "● BACKEND ONLINE"
+        )
+
+        self.backend_status_label.setStyleSheet(
+            "color: #80d6a0;"
+        )
+
+        self.twitch_accounts = data.get(
+            "accounts",
+            [],
+        )
+
+        if not self.twitch_accounts:
+
+            self.twitch_card.set_value(
+                "OFFLINE",
+                "Noch kein Account verbunden"
+            )
+
+            self.account_name_label.setText(
+                "Kein Twitch-Account verbunden"
+            )
+
+            self.account_detail_label.setText(
+                "Verbinde deinen Twitch-Account, um loszulegen."
+            )
+
+            self.twitch_button.setText(
+                "CONNECT TWITCH"
+            )
+
+            return
+
+        account = self.twitch_accounts[0]
+
+        display_name = account.get(
+            "display_name",
+            account.get("login", "Twitch Account"),
+        )
+
+        login = account.get("login", "")
+
+        self.twitch_card.set_value(
+            "CONNECTED",
+            f"{len(self.twitch_accounts)} Account(s) verbunden"
+        )
+
+        self.account_name_label.setText(
+            display_name
+        )
+
+        self.account_detail_label.setText(
+            f"@{login}\n"
+            f"User ID: {account.get('user_id', '')}"
+        )
+
+        self.twitch_button.setText(
+            "CONNECT ANOTHER ACCOUNT"
+        )
+
+    def closeEvent(self, event):
+
+        self.status_timer.stop()
+
+        if self.status_worker is not None:
+            if self.status_worker.isRunning():
+                self.status_worker.wait(3500)
+
+        event.accept()
+
+
