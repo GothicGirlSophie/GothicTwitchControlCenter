@@ -2,6 +2,8 @@
 import sys
 import time
 import httpx
+import keyring
+import obsws_python
 
 from datetime import datetime
 
@@ -336,6 +338,102 @@ class TwitchChannelUpdateWorker(QThread):
             )
 
 
+class OBSWorker(QThread):
+    """Run OBS WebSocket requests outside the Qt UI thread."""
+
+    result_received = Signal(dict)
+    request_failed = Signal(str)
+
+    def __init__(self, operation, host, port, password, scene_name=None):
+        super().__init__()
+        self.operation = operation
+        self.host = host
+        self.port = int(port)
+        self.password = password
+        self.scene_name = scene_name
+
+    @staticmethod
+    def _value(obj, *names, default=None):
+        for name in names:
+            if isinstance(obj, dict) and name in obj:
+                return obj[name]
+            if hasattr(obj, name):
+                return getattr(obj, name)
+        return default
+
+    def run(self):
+        client = None
+        try:
+            client = obsws_python.ReqClient(
+                host=self.host,
+                port=self.port,
+                password=self.password,
+                timeout=5,
+            )
+
+            version = client.get_version()
+            result = {
+                "operation": self.operation,
+                "obs_version": self._value(version, "obs_version", default="OBS Studio"),
+                "websocket_version": self._value(version, "obs_web_socket_version", default=""),
+            }
+
+            if self.operation in {"connect", "refresh", "status"}:
+                scene_data = client.get_scene_list()
+                result["scenes"] = [
+                    item.get("sceneName", "")
+                    for item in getattr(scene_data, "scenes", [])
+                    if item.get("sceneName")
+                ]
+                result["current_scene"] = getattr(
+                    scene_data, "current_program_scene_name", ""
+                )
+
+            elif self.operation == "switch_scene":
+                client.set_current_program_scene(self.scene_name)
+                result["current_scene"] = self.scene_name
+
+            elif self.operation == "start_stream":
+                client.start_stream()
+
+            elif self.operation == "stop_stream":
+                client.stop_stream()
+
+            elif self.operation == "start_record":
+                client.start_record()
+
+            elif self.operation == "stop_record":
+                client.stop_record()
+
+            if self.operation in {"connect", "refresh", "status", "start_stream", "stop_stream", "start_record", "stop_record"}:
+                stream = client.get_stream_status()
+                record = client.get_record_status()
+                stats = client.get_stats()
+                result["stream_active"] = bool(self._value(stream, "output_active", default=False))
+                result["stream_reconnecting"] = bool(self._value(stream, "output_reconnecting", default=False))
+                result["stream_bytes"] = int(self._value(stream, "output_bytes", default=0) or 0)
+                result["stream_timecode"] = self._value(stream, "output_timecode", default="00:00:00")
+                result["record_active"] = bool(self._value(record, "output_active", default=False))
+                result["record_timecode"] = self._value(record, "output_timecode", default="00:00:00")
+                result["fps"] = float(self._value(stats, "active_fps", default=0.0) or 0.0)
+                result["cpu_usage"] = float(self._value(stats, "cpu_usage", default=0.0) or 0.0)
+                result["render_skipped_frames"] = int(self._value(stats, "render_skipped_frames", default=0) or 0)
+                result["output_skipped_frames"] = int(self._value(stats, "output_skipped_frames", default=0) or 0)
+
+            self.result_received.emit(result)
+
+        except Exception as exc:
+            self.request_failed.emit(
+                f"OBS-Anfrage fehlgeschlagen: {type(exc).__name__}: {exc}"
+            )
+        finally:
+            if client is not None:
+                try:
+                    client.disconnect()
+                except Exception:
+                    pass
+
+
 class StatusCard(QFrame):
 
     def __init__(self, title, value, description):
@@ -390,6 +488,13 @@ class MainWindow(QMainWindow):
         self.category_worker = None
         self.channel_update_worker = None
         self.selected_twitch_user_id = None
+        self.obs_worker = None
+        self.obs_current_operation = None
+        self.obs_connected = False
+        self.obs_version_text = ""
+        self.obs_previous_bytes = None
+        self.obs_previous_sample_time = None
+        self.obs_bitrate_kbps = 0.0
 
         self.setup_ui()
 
@@ -404,6 +509,10 @@ class MainWindow(QMainWindow):
         self.stream_refresh_timer = QTimer(self)
         self.stream_refresh_timer.timeout.connect(self.refresh_stream_data)
         self.stream_refresh_timer.start(30000)
+
+        self.obs_metrics_timer = QTimer(self)
+        self.obs_metrics_timer.timeout.connect(self.refresh_obs_metrics)
+        self.obs_metrics_timer.start(2000)
 
         self.refresh_twitch_status()
 
@@ -481,7 +590,7 @@ class MainWindow(QMainWindow):
 
         layout.addStretch()
 
-        version = QLabel("VERSION 1.0.0-ALPHA.2")
+        version = QLabel("VERSION 1.0.0-ALPHA.3")
         version.setObjectName("Subtitle")
 
         layout.addWidget(version)
@@ -542,6 +651,9 @@ class MainWindow(QMainWindow):
 
             elif module == "Twitch Manager":
                 page = self.create_twitch_manager()
+
+            elif module == "OBS Manager":
+                page = self.create_obs_manager()
 
             else:
                 page = self.create_module_page(module)
@@ -1245,6 +1357,466 @@ class MainWindow(QMainWindow):
             worker.deleteLater()
         self.disconnect_worker = None
 
+    def create_obs_manager(self):
+        page = QWidget()
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+
+        scroll_area = QScrollArea()
+        scroll_area.setWidgetResizable(True)
+        scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        page_layout.addWidget(scroll_area)
+
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(30, 25, 30, 25)
+        layout.setSpacing(18)
+        scroll_area.setWidget(content)
+
+        heading = QLabel("OBS Manager")
+        heading.setObjectName("PageTitle")
+        description = QLabel(
+            "Verbinde OBS Studio über die lokale OBS-WebSocket-Schnittstelle."
+        )
+        description.setObjectName("Muted")
+        layout.addWidget(heading)
+        layout.addWidget(description)
+
+        connection_panel = QFrame()
+        connection_panel.setObjectName("Panel")
+        connection_layout = QVBoxLayout(connection_panel)
+        connection_layout.setContentsMargins(22, 20, 22, 20)
+        connection_layout.setSpacing(12)
+
+        panel_heading = QLabel("OBS WEBSOCKET CONNECTION")
+        panel_heading.setStyleSheet("font-weight: bold; color: #d8b8f2;")
+        connection_layout.addWidget(panel_heading)
+
+        self.obs_status_label = QLabel("● DISCONNECTED")
+        self.obs_status_label.setStyleSheet("color: #e27d7d; font-weight: bold;")
+        connection_layout.addWidget(self.obs_status_label)
+
+        host_row = QHBoxLayout()
+        host_label = QLabel("Host")
+        host_label.setMinimumWidth(90)
+        self.obs_host_input = QLineEdit("127.0.0.1")
+        self.obs_host_input.setMinimumHeight(38)
+        host_row.addWidget(host_label)
+        host_row.addWidget(self.obs_host_input, 1)
+        connection_layout.addLayout(host_row)
+
+        port_row = QHBoxLayout()
+        port_label = QLabel("Port")
+        port_label.setMinimumWidth(90)
+        self.obs_port_input = QLineEdit("4455")
+        self.obs_port_input.setMinimumHeight(38)
+        self.obs_port_input.setMaximumWidth(150)
+        port_row.addWidget(port_label)
+        port_row.addWidget(self.obs_port_input)
+        port_row.addStretch()
+        connection_layout.addLayout(port_row)
+
+        password_row = QHBoxLayout()
+        password_label = QLabel("WebSocket password")
+        password_label.setMinimumWidth(150)
+        self.obs_password_input = QLineEdit()
+        self.obs_password_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.obs_password_input.setPlaceholderText(
+            "Passwort aus den OBS-WebSocket-Einstellungen"
+        )
+        self.obs_password_input.setMinimumHeight(38)
+        password_row.addWidget(password_label)
+        password_row.addWidget(self.obs_password_input, 1)
+        connection_layout.addLayout(password_row)
+
+        button_row = QHBoxLayout()
+        self.obs_connect_button = QPushButton("CONNECT OBS")
+        self.obs_connect_button.setObjectName("ActionButton")
+        self.obs_connect_button.clicked.connect(self.connect_obs)
+        self.obs_disconnect_button = QPushButton("DISCONNECT")
+        self.obs_disconnect_button.setObjectName("SecondaryButton")
+        self.obs_disconnect_button.setEnabled(False)
+        self.obs_disconnect_button.clicked.connect(self.disconnect_obs)
+        self.obs_refresh_button = QPushButton("REFRESH STATUS")
+        self.obs_refresh_button.setObjectName("SecondaryButton")
+        self.obs_refresh_button.clicked.connect(self.refresh_obs)
+        button_row.addWidget(self.obs_connect_button)
+        button_row.addWidget(self.obs_disconnect_button)
+        button_row.addWidget(self.obs_refresh_button)
+        button_row.addStretch()
+        connection_layout.addLayout(button_row)
+
+        self.obs_version_label = QLabel("OBS-Version: Noch nicht verbunden")
+        self.obs_version_label.setObjectName("Muted")
+        connection_layout.addWidget(self.obs_version_label)
+        layout.addWidget(connection_panel)
+
+        scenes_panel = QFrame()
+        scenes_panel.setObjectName("Panel")
+        scenes_layout = QVBoxLayout(scenes_panel)
+        scenes_layout.setContentsMargins(22, 20, 22, 20)
+        scenes_layout.setSpacing(12)
+
+        scenes_heading = QLabel("SCENE CONTROL")
+        scenes_heading.setStyleSheet("font-weight: bold; color: #d8b8f2;")
+        scenes_layout.addWidget(scenes_heading)
+
+        self.obs_current_scene_label = QLabel("Aktuelle Szene: –")
+        self.obs_current_scene_label.setObjectName("Muted")
+        scenes_layout.addWidget(self.obs_current_scene_label)
+
+        scene_row = QHBoxLayout()
+        self.obs_scene_combo = QComboBox()
+        self.obs_scene_combo.setMinimumHeight(40)
+        self.obs_scene_combo.setPlaceholderText("Szene auswählen")
+        self.obs_scene_combo.setEnabled(False)
+        self.obs_scene_button = QPushButton("SWITCH SCENE")
+        self.obs_scene_button.setObjectName("ActionButton")
+        self.obs_scene_button.setEnabled(False)
+        self.obs_scene_button.clicked.connect(self.switch_obs_scene)
+        scene_row.addWidget(self.obs_scene_combo, 1)
+        scene_row.addWidget(self.obs_scene_button)
+        scenes_layout.addLayout(scene_row)
+        layout.addWidget(scenes_panel)
+
+        control_panel = QFrame()
+        control_panel.setObjectName("Panel")
+        control_layout = QVBoxLayout(control_panel)
+        control_layout.setContentsMargins(22, 20, 22, 20)
+        control_layout.setSpacing(12)
+
+        control_heading = QLabel("STREAM & RECORDING CONTROL")
+        control_heading.setStyleSheet("font-weight: bold; color: #d8b8f2;")
+        control_layout.addWidget(control_heading)
+
+        self.obs_stream_status_label = QLabel("Stream: UNKNOWN")
+        self.obs_stream_status_label.setObjectName("Muted")
+        self.obs_record_status_label = QLabel("Aufnahme: UNKNOWN")
+        self.obs_record_status_label.setObjectName("Muted")
+        control_layout.addWidget(self.obs_stream_status_label)
+        control_layout.addWidget(self.obs_record_status_label)
+
+        control_buttons = QHBoxLayout()
+        self.obs_start_stream_button = QPushButton("START STREAM")
+        self.obs_start_stream_button.setObjectName("ActionButton")
+        self.obs_start_stream_button.clicked.connect(self.start_obs_stream)
+        self.obs_stop_stream_button = QPushButton("STOP STREAM")
+        self.obs_stop_stream_button.setObjectName("SecondaryButton")
+        self.obs_stop_stream_button.clicked.connect(self.stop_obs_stream)
+        self.obs_start_record_button = QPushButton("START RECORDING")
+        self.obs_start_record_button.setObjectName("ActionButton")
+        self.obs_start_record_button.clicked.connect(self.start_obs_recording)
+        self.obs_stop_record_button = QPushButton("STOP RECORDING")
+        self.obs_stop_record_button.setObjectName("SecondaryButton")
+        self.obs_stop_record_button.clicked.connect(self.stop_obs_recording)
+        for button in (self.obs_start_stream_button, self.obs_stop_stream_button,
+                       self.obs_start_record_button, self.obs_stop_record_button):
+            button.setEnabled(False)
+            control_buttons.addWidget(button)
+        control_layout.addLayout(control_buttons)
+        layout.addWidget(control_panel)
+
+        performance_panel = QFrame()
+        performance_panel.setObjectName("Panel")
+        performance_layout = QVBoxLayout(performance_panel)
+        performance_layout.setContentsMargins(22, 20, 22, 20)
+        performance_layout.setSpacing(12)
+        performance_heading = QLabel("LIVE PERFORMANCE")
+        performance_heading.setStyleSheet("font-weight: bold; color: #d8b8f2;")
+        performance_layout.addWidget(performance_heading)
+
+        performance_grid = QGridLayout()
+        performance_grid.setSpacing(18)
+        self.obs_fps_label = QLabel("FPS: –")
+        self.obs_bitrate_label = QLabel("Bitrate: –")
+        self.obs_cpu_label = QLabel("CPU: –")
+        self.obs_dropped_label = QLabel("Ausgelassene Frames: –")
+        self.obs_stream_time_label = QLabel("Streamzeit: –")
+        self.obs_record_time_label = QLabel("Aufnahmezeit: –")
+        for label in (self.obs_fps_label, self.obs_bitrate_label, self.obs_cpu_label,
+                      self.obs_dropped_label, self.obs_stream_time_label, self.obs_record_time_label):
+            label.setObjectName("Muted")
+        performance_grid.addWidget(self.obs_fps_label, 0, 0)
+        performance_grid.addWidget(self.obs_bitrate_label, 0, 1)
+        performance_grid.addWidget(self.obs_cpu_label, 0, 2)
+        performance_grid.addWidget(self.obs_dropped_label, 1, 0)
+        performance_grid.addWidget(self.obs_stream_time_label, 1, 1)
+        performance_grid.addWidget(self.obs_record_time_label, 1, 2)
+        performance_layout.addLayout(performance_grid)
+        layout.addWidget(performance_panel)
+        layout.addStretch()
+
+        # Load a previously saved password without exposing it in the UI.
+        try:
+            saved_password = keyring.get_password(
+                "GothicTwitchControlCenter", "obs_websocket_password"
+            )
+            if saved_password:
+                self.obs_password_input.setText(saved_password)
+        except Exception:
+            self.obs_password_input.setToolTip(
+                "Windows Credential Manager ist momentan nicht verfügbar."
+            )
+        return page
+
+    def _start_obs_request(self, operation, scene_name=None):
+        if self.obs_worker is not None and self.obs_worker.isRunning():
+            return
+
+        host = self.obs_host_input.text().strip()
+        port_text = self.obs_port_input.text().strip()
+        if not host or not port_text.isdigit() or not (1 <= int(port_text) <= 65535):
+            QMessageBox.warning(self, "OBS Manager", "Bitte prüfe Host und Port.")
+            return
+
+        password = self.obs_password_input.text()
+        if not password:
+            try:
+                password = keyring.get_password(
+                    "GothicTwitchControlCenter", "obs_websocket_password"
+                ) or ""
+            except Exception:
+                password = ""
+
+        self.obs_current_operation = operation
+        if operation != "status":
+            self.obs_connect_button.setEnabled(False)
+            self.obs_refresh_button.setEnabled(False)
+            self.obs_status_label.setText("● CONNECTING...")
+            self.obs_status_label.setStyleSheet("color: #d6b66e; font-weight: bold;")
+
+        self.obs_worker = OBSWorker(operation, host, int(port_text), password, scene_name)
+        self.obs_worker.result_received.connect(self.handle_obs_result)
+        self.obs_worker.request_failed.connect(self.handle_obs_error)
+        self.obs_worker.finished.connect(self.obs_worker_finished)
+        self.obs_worker.start()
+
+    def connect_obs(self):
+        self._start_obs_request("connect")
+
+    def refresh_obs(self):
+        self._start_obs_request("refresh")
+
+    def switch_obs_scene(self):
+        scene_name = self.obs_scene_combo.currentText().strip()
+        if not scene_name:
+            return
+        self._start_obs_request("switch_scene", scene_name)
+
+    def handle_obs_result(self, result):
+        self.obs_connected = True
+        self.obs_status_label.setText("● CONNECTED")
+        self.obs_status_label.setStyleSheet("color: #80d6a0; font-weight: bold;")
+        version = result.get("obs_version") or "OBS Studio"
+        websocket_version = result.get("websocket_version")
+        version_text = f"OBS-Version: {version}"
+        if websocket_version:
+            version_text += f" | WebSocket: {websocket_version}"
+        self.obs_version_label.setText(version_text)
+        self.obs_card.set_value("CONNECTED", f"OBS Studio {version}")
+
+        if "scenes" in result:
+            current = self.obs_scene_combo.currentText()
+            self.obs_scene_combo.clear()
+            self.obs_scene_combo.addItems(result["scenes"])
+            current_scene = result.get("current_scene", "")
+            if current_scene:
+                index = self.obs_scene_combo.findText(current_scene)
+                if index >= 0:
+                    self.obs_scene_combo.setCurrentIndex(index)
+            self.obs_current_scene_label.setText(
+                f"Aktuelle Szene: {current_scene or 'Nicht verfügbar'}"
+            )
+        elif result.get("current_scene"):
+            self.obs_current_scene_label.setText(
+                f"Aktuelle Szene: {result['current_scene']}"
+            )
+            index = self.obs_scene_combo.findText(result["current_scene"])
+            if index >= 0:
+                self.obs_scene_combo.setCurrentIndex(index)
+
+        self.obs_scene_combo.setEnabled(self.obs_scene_combo.count() > 0)
+        self.obs_scene_button.setEnabled(self.obs_scene_combo.count() > 0)
+        self.obs_disconnect_button.setEnabled(True)
+        self._set_obs_controls_enabled(True)
+        self._update_obs_metrics(result)
+
+        # Persist only after OBS has accepted the connection credentials.
+        entered_password = self.obs_password_input.text()
+        if entered_password:
+            try:
+                keyring.set_password(
+                    "GothicTwitchControlCenter",
+                    "obs_websocket_password",
+                    entered_password,
+                )
+            except Exception:
+                self.obs_password_input.setToolTip(
+                    "Verbindung steht, aber das Passwort konnte nicht im Windows Credential Manager gespeichert werden."
+                )
+
+    def _set_obs_controls_enabled(self, enabled):
+        for button in (self.obs_start_stream_button, self.obs_stop_stream_button,
+                       self.obs_start_record_button, self.obs_stop_record_button):
+            button.setEnabled(enabled)
+
+    def refresh_obs_metrics(self):
+        if self.obs_connected:
+            self._start_obs_request("status")
+
+    def _update_obs_metrics(self, result):
+        if "stream_active" not in result:
+            return
+        stream_active = result.get("stream_active", False)
+        record_active = result.get("record_active", False)
+        stream_status_text = "● Stream: LIVE" if stream_active else "● Stream: OFFLINE"
+        record_status_text = "● Aufnahme: RECORDING" if record_active else "● Aufnahme: INACTIVE"
+        self.obs_stream_status_label.setText(stream_status_text)
+        self.obs_record_status_label.setText(record_status_text)
+        if hasattr(self, "dashboard_obs_stream_label"):
+            self.dashboard_obs_stream_label.setText(stream_status_text)
+            self.dashboard_obs_record_label.setText(record_status_text)
+        self.obs_stream_status_label.setStyleSheet(
+            "color: #80d6a0; font-weight: bold;" if stream_active
+            else "color: #a99bb8; font-weight: bold;"
+        )
+        self.obs_record_status_label.setStyleSheet(
+            "color: #e27d7d; font-weight: bold;" if record_active
+            else "color: #a99bb8; font-weight: bold;"
+        )
+        self.obs_start_stream_button.setEnabled(not stream_active)
+        self.obs_stop_stream_button.setEnabled(stream_active)
+        self.obs_start_record_button.setEnabled(not record_active)
+        self.obs_stop_record_button.setEnabled(record_active)
+
+        fps = result.get("fps", 0.0)
+        cpu = result.get("cpu_usage", 0.0)
+        self.obs_fps_label.setText(f"FPS: {fps:.1f}")
+        self.obs_cpu_label.setText(f"CPU: {cpu:.1f}%")
+        if hasattr(self, "dashboard_obs_fps_label"):
+            self.dashboard_obs_fps_label.setText(f"FPS: {fps:.1f}")
+            self.dashboard_obs_cpu_label.setText(f"CPU: {cpu:.1f}%")
+        self.obs_dropped_label.setText(
+            "Ausgelassene Frames: "
+            f"Render {result.get('render_skipped_frames', result.get('render_missed_frames', 0))} | "
+            f"Output {result.get('output_skipped_frames', 0)}"
+        )
+        self.obs_stream_time_label.setText(
+            f"Streamzeit: {result.get('stream_timecode', '00:00:00')}"
+            if stream_active else "Streamzeit: –"
+        )
+        self.obs_record_time_label.setText(
+            f"Aufnahmezeit: {result.get('record_timecode', '00:00:00')}"
+            if record_active else "Aufnahmezeit: –"
+        )
+
+        current_bytes = result.get("stream_bytes")
+        now = time.monotonic()
+        if stream_active and current_bytes is not None:
+            if self.obs_previous_bytes is not None and self.obs_previous_sample_time is not None:
+                elapsed = now - self.obs_previous_sample_time
+                delta = current_bytes - self.obs_previous_bytes
+                if elapsed > 0 and delta >= 0:
+                    self.obs_bitrate_kbps = (delta * 8) / elapsed / 1000
+            self.obs_previous_bytes = current_bytes
+            self.obs_previous_sample_time = now
+            self.obs_bitrate_label.setText(f"Bitrate: {self.obs_bitrate_kbps:,.0f} kbit/s")
+            if hasattr(self, "dashboard_obs_bitrate_label"):
+                self.dashboard_obs_bitrate_label.setText(
+                    f"Bitrate: {self.obs_bitrate_kbps:,.0f} kbit/s"
+                )
+        else:
+            self.obs_previous_bytes = None
+            self.obs_previous_sample_time = None
+            self.obs_bitrate_kbps = 0.0
+            self.obs_bitrate_label.setText("Bitrate: – (Stream offline)")
+            if hasattr(self, "dashboard_obs_bitrate_label"):
+                self.dashboard_obs_bitrate_label.setText("Bitrate: –")
+
+        dropped_text = (
+            "Frames: "
+            f"Render {result.get('render_skipped_frames', result.get('render_missed_frames', 0))} | "
+            f"Output {result.get('output_skipped_frames', 0)}"
+        )
+        if hasattr(self, "dashboard_obs_dropped_label"):
+            self.dashboard_obs_dropped_label.setText(dropped_text)
+
+    def start_obs_stream(self):
+        self._start_obs_request("start_stream")
+
+    def stop_obs_stream(self):
+        answer = QMessageBox.question(
+            self, "Stream stoppen?", "Möchtest du deinen Livestream wirklich beenden?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._start_obs_request("stop_stream")
+
+    def start_obs_recording(self):
+        self._start_obs_request("start_record")
+
+    def stop_obs_recording(self):
+        answer = QMessageBox.question(
+            self, "Aufnahme stoppen?", "Möchtest du die Aufnahme wirklich beenden?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._start_obs_request("stop_record")
+
+    def handle_obs_error(self, message):
+        failed_operation = self.obs_current_operation
+        self.obs_connected = False
+        self.obs_status_label.setText("● CONNECTION FAILED")
+        self.obs_status_label.setStyleSheet("color: #e27d7d; font-weight: bold;")
+        self.obs_card.set_value("DISCONNECTED", "OBS-Verbindung fehlgeschlagen")
+        self.obs_disconnect_button.setEnabled(False)
+        self.obs_scene_combo.setEnabled(False)
+        self.obs_scene_button.setEnabled(False)
+        self._set_obs_controls_enabled(False)
+        if failed_operation != "status":
+            QMessageBox.warning(self, "OBS Manager", message)
+
+    def obs_worker_finished(self):
+        worker = self.obs_worker
+        if worker is not None:
+            worker.deleteLater()
+        self.obs_worker = None
+        self.obs_current_operation = None
+        self.obs_connect_button.setEnabled(True)
+        self.obs_refresh_button.setEnabled(True)
+
+    def disconnect_obs(self):
+        self.obs_connected = False
+        self.obs_status_label.setText("● DISCONNECTED")
+        self.obs_status_label.setStyleSheet("color: #e27d7d; font-weight: bold;")
+        self.obs_version_label.setText("OBS-Version: Nicht verbunden")
+        self.obs_current_scene_label.setText("Aktuelle Szene: –")
+        self.obs_scene_combo.clear()
+        self.obs_scene_combo.setEnabled(False)
+        self.obs_scene_button.setEnabled(False)
+        self.obs_disconnect_button.setEnabled(False)
+        self._set_obs_controls_enabled(False)
+        self.obs_card.set_value("DISCONNECTED", "OBS nicht verbunden")
+        self.obs_stream_status_label.setText("Stream: UNKNOWN")
+        self.obs_record_status_label.setText("Aufnahme: UNKNOWN")
+        self.obs_fps_label.setText("FPS: –")
+        self.obs_bitrate_label.setText("Bitrate: –")
+        self.obs_cpu_label.setText("CPU: –")
+        self.obs_dropped_label.setText("Ausgelassene Frames: –")
+        self.obs_stream_time_label.setText("Streamzeit: –")
+        self.obs_record_time_label.setText("Aufnahmezeit: –")
+        if hasattr(self, "dashboard_obs_stream_label"):
+            self.dashboard_obs_stream_label.setText("● Stream: UNKNOWN")
+            self.dashboard_obs_record_label.setText("● Aufnahme: UNKNOWN")
+            self.dashboard_obs_fps_label.setText("FPS: –")
+            self.dashboard_obs_bitrate_label.setText("Bitrate: –")
+            self.dashboard_obs_cpu_label.setText("CPU: –")
+            self.dashboard_obs_dropped_label.setText("Frames: –")
+        self.obs_previous_bytes = None
+        self.obs_previous_sample_time = None
+
     def create_module_page(self, module_name):
 
         page = QWidget()
@@ -1347,6 +1919,44 @@ class MainWindow(QMainWindow):
 
         layout.addLayout(cards)
 
+        obs_overview_panel = QFrame()
+        obs_overview_panel.setObjectName("Panel")
+        obs_overview_layout = QVBoxLayout(obs_overview_panel)
+        obs_overview_layout.setContentsMargins(20, 18, 20, 18)
+        obs_overview_layout.setSpacing(12)
+
+        obs_overview_heading = QLabel("OBS LIVE OVERVIEW")
+        obs_overview_heading.setStyleSheet(
+            "font-weight: bold; color: #d8b8f2;"
+        )
+        obs_overview_layout.addWidget(obs_overview_heading)
+
+        obs_overview_grid = QGridLayout()
+        obs_overview_grid.setSpacing(12)
+        self.dashboard_obs_stream_label = QLabel("● Stream: UNKNOWN")
+        self.dashboard_obs_record_label = QLabel("● Aufnahme: UNKNOWN")
+        self.dashboard_obs_fps_label = QLabel("FPS: –")
+        self.dashboard_obs_bitrate_label = QLabel("Bitrate: –")
+        self.dashboard_obs_cpu_label = QLabel("CPU: –")
+        self.dashboard_obs_dropped_label = QLabel("Frames: –")
+        for label in (
+            self.dashboard_obs_stream_label,
+            self.dashboard_obs_record_label,
+            self.dashboard_obs_fps_label,
+            self.dashboard_obs_bitrate_label,
+            self.dashboard_obs_cpu_label,
+            self.dashboard_obs_dropped_label,
+        ):
+            label.setObjectName("Muted")
+        obs_overview_grid.addWidget(self.dashboard_obs_stream_label, 0, 0)
+        obs_overview_grid.addWidget(self.dashboard_obs_record_label, 0, 1)
+        obs_overview_grid.addWidget(self.dashboard_obs_fps_label, 1, 0)
+        obs_overview_grid.addWidget(self.dashboard_obs_bitrate_label, 1, 1)
+        obs_overview_grid.addWidget(self.dashboard_obs_cpu_label, 2, 0)
+        obs_overview_grid.addWidget(self.dashboard_obs_dropped_label, 2, 1)
+        obs_overview_layout.addLayout(obs_overview_grid)
+        layout.addWidget(obs_overview_panel)
+
         account_panel = QFrame()
         account_panel.setObjectName("Panel")
 
@@ -1411,8 +2021,9 @@ class MainWindow(QMainWindow):
             self.connect_twitch
         )
 
-        obs_button = QPushButton("CONNECT OBS")
+        obs_button = QPushButton("OPEN OBS MANAGER")
         obs_button.setObjectName("SecondaryButton")
+        obs_button.clicked.connect(lambda: self.navigate("OBS Manager"))
 
         overlay_button = QPushButton("MANAGE OVERLAYS")
         overlay_button.setObjectName("SecondaryButton")
@@ -1570,6 +2181,7 @@ class MainWindow(QMainWindow):
 
         self.status_timer.stop()
         self.stream_refresh_timer.stop()
+        self.obs_metrics_timer.stop()
 
         if self.status_worker is not None:
             if self.status_worker.isRunning():
@@ -1583,6 +2195,7 @@ class MainWindow(QMainWindow):
             self.channel_worker,
             self.category_worker,
             self.channel_update_worker,
+            self.obs_worker,
         ):
             if worker is not None and worker.isRunning():
                 worker.wait(5500)
