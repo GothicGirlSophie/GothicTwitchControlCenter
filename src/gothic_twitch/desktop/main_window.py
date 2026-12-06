@@ -491,10 +491,14 @@ class MainWindow(QMainWindow):
         self.obs_worker = None
         self.obs_current_operation = None
         self.obs_connected = False
+        self.obs_stream_active = False
+        self.obs_record_active = False
         self.obs_version_text = ""
         self.obs_previous_bytes = None
         self.obs_previous_sample_time = None
         self.obs_bitrate_kbps = 0.0
+        self.obs_previous_render_dropped = None
+        self.obs_previous_output_dropped = None
 
         self.setup_ui()
 
@@ -1582,8 +1586,25 @@ class MainWindow(QMainWindow):
         if operation != "status":
             self.obs_connect_button.setEnabled(False)
             self.obs_refresh_button.setEnabled(False)
+
+        if operation in {"connect", "refresh"}:
             self.obs_status_label.setText("● CONNECTING...")
             self.obs_status_label.setStyleSheet("color: #d6b66e; font-weight: bold;")
+
+        # Lock all stream/record controls while a command is being processed.
+        # The next status response will re-enable only actions that make sense.
+        if operation in {"start_stream", "stop_stream", "start_record", "stop_record"}:
+            self._set_obs_controls_enabled(False)
+            pending_labels = {
+                "start_stream": "● Stream: STARTING...",
+                "stop_stream": "● Stream: STOPPING...",
+                "start_record": "● Aufnahme: STARTING...",
+                "stop_record": "● Aufnahme: STOPPING...",
+            }
+            if operation in {"start_stream", "stop_stream"}:
+                self.obs_stream_status_label.setText(pending_labels[operation])
+            else:
+                self.obs_record_status_label.setText(pending_labels[operation])
 
         self.obs_worker = OBSWorker(operation, host, int(port_text), password, scene_name)
         self.obs_worker.result_received.connect(self.handle_obs_result)
@@ -1656,9 +1677,12 @@ class MainWindow(QMainWindow):
                 )
 
     def _set_obs_controls_enabled(self, enabled):
-        for button in (self.obs_start_stream_button, self.obs_stop_stream_button,
-                       self.obs_start_record_button, self.obs_stop_record_button):
-            button.setEnabled(enabled)
+        """Enable only OBS actions that match the latest known output state."""
+        connected = bool(enabled and self.obs_connected)
+        self.obs_start_stream_button.setEnabled(connected and not self.obs_stream_active)
+        self.obs_stop_stream_button.setEnabled(connected and self.obs_stream_active)
+        self.obs_start_record_button.setEnabled(connected and not self.obs_record_active)
+        self.obs_stop_record_button.setEnabled(connected and self.obs_record_active)
 
     def refresh_obs_metrics(self):
         if self.obs_connected:
@@ -1667,8 +1691,10 @@ class MainWindow(QMainWindow):
     def _update_obs_metrics(self, result):
         if "stream_active" not in result:
             return
-        stream_active = result.get("stream_active", False)
-        record_active = result.get("record_active", False)
+        stream_active = bool(result.get("stream_active", False))
+        record_active = bool(result.get("record_active", False))
+        self.obs_stream_active = stream_active
+        self.obs_record_active = record_active
         stream_status_text = "● Stream: LIVE" if stream_active else "● Stream: OFFLINE"
         record_status_text = "● Aufnahme: RECORDING" if record_active else "● Aufnahme: INACTIVE"
         self.obs_stream_status_label.setText(stream_status_text)
@@ -1684,10 +1710,7 @@ class MainWindow(QMainWindow):
             "color: #e27d7d; font-weight: bold;" if record_active
             else "color: #a99bb8; font-weight: bold;"
         )
-        self.obs_start_stream_button.setEnabled(not stream_active)
-        self.obs_stop_stream_button.setEnabled(stream_active)
-        self.obs_start_record_button.setEnabled(not record_active)
-        self.obs_stop_record_button.setEnabled(record_active)
+        self._set_obs_controls_enabled(True)
 
         fps = result.get("fps", 0.0)
         cpu = result.get("cpu_usage", 0.0)
@@ -1733,18 +1756,72 @@ class MainWindow(QMainWindow):
             if hasattr(self, "dashboard_obs_bitrate_label"):
                 self.dashboard_obs_bitrate_label.setText("Bitrate: –")
 
+        render_dropped = int(
+            result.get("render_skipped_frames", result.get("render_missed_frames", 0)) or 0
+        )
+        output_dropped = int(result.get("output_skipped_frames", 0) or 0)
         dropped_text = (
-            "Frames: "
-            f"Render {result.get('render_skipped_frames', result.get('render_missed_frames', 0))} | "
-            f"Output {result.get('output_skipped_frames', 0)}"
+            f"Frames: Render {render_dropped} | Output {output_dropped}"
         )
         if hasattr(self, "dashboard_obs_dropped_label"):
             self.dashboard_obs_dropped_label.setText(dropped_text)
 
+        self._update_obs_warnings(
+            stream_active=stream_active,
+            fps=fps,
+            cpu=cpu,
+            render_dropped=render_dropped,
+            output_dropped=output_dropped,
+        )
+
+    def _update_obs_warnings(
+        self, stream_active, fps, cpu, render_dropped, output_dropped
+    ):
+        if not hasattr(self, "dashboard_obs_warning_label"):
+            return
+
+        warnings = []
+        if stream_active and fps < 55.0:
+            warnings.append(f"Niedrige FPS ({fps:.1f})")
+
+        if cpu >= 80.0:
+            warnings.append(f"Hohe CPU-Auslastung ({cpu:.1f} %)")
+
+        previous_render = self.obs_previous_render_dropped
+        previous_output = self.obs_previous_output_dropped
+
+        if stream_active:
+            if previous_render is not None and render_dropped > previous_render:
+                warnings.append("Render-Frames werden ausgelassen")
+            if previous_output is not None and output_dropped > previous_output:
+                warnings.append("Output-Frames werden ausgelassen")
+
+        self.obs_previous_render_dropped = render_dropped
+        self.obs_previous_output_dropped = output_dropped
+
+        if warnings:
+            self.dashboard_obs_warning_label.setText(
+                "⚠ WARNUNG: " + " · ".join(warnings)
+            )
+            self.dashboard_obs_warning_label.setStyleSheet(
+                "color: #f0a36b; font-weight: bold;"
+            )
+        else:
+            self.dashboard_obs_warning_label.setText(
+                "✓ Keine aktuellen OBS-Warnungen"
+            )
+            self.dashboard_obs_warning_label.setStyleSheet(
+                "color: #80d6a0; font-weight: bold;"
+            )
+
     def start_obs_stream(self):
+        if not self.obs_connected or self.obs_stream_active:
+            return
         self._start_obs_request("start_stream")
 
     def stop_obs_stream(self):
+        if not self.obs_connected or not self.obs_stream_active:
+            return
         answer = QMessageBox.question(
             self, "Stream stoppen?", "Möchtest du deinen Livestream wirklich beenden?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -1754,9 +1831,13 @@ class MainWindow(QMainWindow):
             self._start_obs_request("stop_stream")
 
     def start_obs_recording(self):
+        if not self.obs_connected or self.obs_record_active:
+            return
         self._start_obs_request("start_record")
 
     def stop_obs_recording(self):
+        if not self.obs_connected or not self.obs_record_active:
+            return
         answer = QMessageBox.question(
             self, "Aufnahme stoppen?", "Möchtest du die Aufnahme wirklich beenden?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -1768,6 +1849,8 @@ class MainWindow(QMainWindow):
     def handle_obs_error(self, message):
         failed_operation = self.obs_current_operation
         self.obs_connected = False
+        self.obs_stream_active = False
+        self.obs_record_active = False
         self.obs_status_label.setText("● CONNECTION FAILED")
         self.obs_status_label.setStyleSheet("color: #e27d7d; font-weight: bold;")
         self.obs_card.set_value("DISCONNECTED", "OBS-Verbindung fehlgeschlagen")
@@ -1775,6 +1858,15 @@ class MainWindow(QMainWindow):
         self.obs_scene_combo.setEnabled(False)
         self.obs_scene_button.setEnabled(False)
         self._set_obs_controls_enabled(False)
+        self.obs_previous_render_dropped = None
+        self.obs_previous_output_dropped = None
+        if hasattr(self, "dashboard_obs_warning_label"):
+            self.dashboard_obs_warning_label.setText(
+                "OBS nicht verbunden – Warnüberwachung pausiert"
+            )
+            self.dashboard_obs_warning_label.setStyleSheet(
+                "color: #a99bb8;"
+            )
         if failed_operation != "status":
             QMessageBox.warning(self, "OBS Manager", message)
 
@@ -1789,6 +1881,8 @@ class MainWindow(QMainWindow):
 
     def disconnect_obs(self):
         self.obs_connected = False
+        self.obs_stream_active = False
+        self.obs_record_active = False
         self.obs_status_label.setText("● DISCONNECTED")
         self.obs_status_label.setStyleSheet("color: #e27d7d; font-weight: bold;")
         self.obs_version_label.setText("OBS-Version: Nicht verbunden")
@@ -1816,6 +1910,15 @@ class MainWindow(QMainWindow):
             self.dashboard_obs_dropped_label.setText("Frames: –")
         self.obs_previous_bytes = None
         self.obs_previous_sample_time = None
+        self.obs_previous_render_dropped = None
+        self.obs_previous_output_dropped = None
+        if hasattr(self, "dashboard_obs_warning_label"):
+            self.dashboard_obs_warning_label.setText(
+                "OBS nicht verbunden – Warnüberwachung pausiert"
+            )
+            self.dashboard_obs_warning_label.setStyleSheet(
+                "color: #a99bb8;"
+            )
 
     def create_module_page(self, module_name):
 
@@ -1955,6 +2058,14 @@ class MainWindow(QMainWindow):
         obs_overview_grid.addWidget(self.dashboard_obs_cpu_label, 2, 0)
         obs_overview_grid.addWidget(self.dashboard_obs_dropped_label, 2, 1)
         obs_overview_layout.addLayout(obs_overview_grid)
+
+        self.dashboard_obs_warning_label = QLabel(
+            "OBS nicht verbunden – Warnüberwachung pausiert"
+        )
+        self.dashboard_obs_warning_label.setObjectName("Muted")
+        self.dashboard_obs_warning_label.setWordWrap(True)
+        obs_overview_layout.addWidget(self.dashboard_obs_warning_label)
+
         layout.addWidget(obs_overview_panel)
 
         account_panel = QFrame()
