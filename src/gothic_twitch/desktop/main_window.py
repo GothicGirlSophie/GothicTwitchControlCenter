@@ -1,6 +1,9 @@
 
 import sys
+import time
 import httpx
+
+from datetime import datetime
 
 from PySide6.QtCore import Qt, QTimer, QThread, Signal, QUrl
 from PySide6.QtGui import QDesktopServices, QPixmap
@@ -16,6 +19,8 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QMessageBox,
     QScrollArea,
+    QLineEdit,
+    QComboBox,
 )
 
 
@@ -226,6 +231,111 @@ class DisconnectWorker(QThread):
             )
 
 
+
+
+class TwitchChannelWorker(QThread):
+    """Load channel information and live status in the background."""
+
+    result_received = Signal(dict, dict)
+    request_failed = Signal(str)
+
+    def __init__(self, user_id):
+        super().__init__()
+        self.user_id = str(user_id)
+
+    def run(self):
+        try:
+            channel_response = httpx.get(
+                f"{API_BASE_URL}/twitch/channel",
+                params={"user_id": self.user_id},
+                timeout=15.0,
+            )
+            channel_response.raise_for_status()
+            stream_response = httpx.get(
+                f"{API_BASE_URL}/twitch/stream",
+                params={"user_id": self.user_id},
+                timeout=15.0,
+            )
+            stream_response.raise_for_status()
+            channel = channel_response.json().get("channel", {})
+            stream_data = stream_response.json()
+            self.result_received.emit(channel, stream_data)
+        except httpx.HTTPStatusError as exc:
+            self.request_failed.emit(
+                f"Twitch API Fehler: HTTP {exc.response.status_code}"
+            )
+        except httpx.HTTPError:
+            self.request_failed.emit("Backend oder Twitch API nicht erreichbar.")
+        except (ValueError, TypeError):
+            self.request_failed.emit("Ungültige Antwort vom Backend.")
+
+
+class TwitchCategorySearchWorker(QThread):
+    """Search Twitch categories through the local backend."""
+
+    result_received = Signal(list)
+    request_failed = Signal(str)
+
+    def __init__(self, user_id, query):
+        super().__init__()
+        self.user_id = str(user_id)
+        self.query = query
+
+    def run(self):
+        try:
+            response = httpx.get(
+                f"{API_BASE_URL}/twitch/categories",
+                params={"user_id": self.user_id, "query": self.query},
+                timeout=15.0,
+            )
+            response.raise_for_status()
+            self.result_received.emit(response.json().get("categories", []))
+        except httpx.HTTPStatusError as exc:
+            self.request_failed.emit(
+                f"Kategoriesuche fehlgeschlagen: HTTP {exc.response.status_code}"
+            )
+        except httpx.HTTPError:
+            self.request_failed.emit("Backend oder Twitch API nicht erreichbar.")
+
+
+class TwitchChannelUpdateWorker(QThread):
+    """Update Twitch channel metadata in the background."""
+
+    update_finished = Signal(bool, str)
+    request_failed = Signal(str)
+
+    def __init__(self, user_id, payload):
+        super().__init__()
+        self.user_id = str(user_id)
+        self.payload = payload
+
+    def run(self):
+        try:
+            response = httpx.patch(
+                f"{API_BASE_URL}/twitch/channel",
+                params={"user_id": self.user_id},
+                json=self.payload,
+                timeout=20.0,
+            )
+            response.raise_for_status()
+            self.update_finished.emit(
+                True, "Deine Twitch-Kanalinformationen wurden aktualisiert."
+            )
+        except httpx.HTTPStatusError as exc:
+            try:
+                detail = exc.response.json().get("detail", "")
+            except ValueError:
+                detail = ""
+            self.update_finished.emit(
+                False,
+                detail or f"Twitch API Fehler: HTTP {exc.response.status_code}",
+            )
+        except httpx.HTTPError:
+            self.update_finished.emit(
+                False, "Backend oder Twitch API nicht erreichbar."
+            )
+
+
 class StatusCard(QFrame):
 
     def __init__(self, title, value, description):
@@ -276,6 +386,10 @@ class MainWindow(QMainWindow):
         self.disconnect_worker = None
         self.twitch_accounts = []
         self.avatar_workers = []
+        self.channel_worker = None
+        self.category_worker = None
+        self.channel_update_worker = None
+        self.selected_twitch_user_id = None
 
         self.setup_ui()
 
@@ -285,6 +399,11 @@ class MainWindow(QMainWindow):
             self.refresh_twitch_status
         )
         self.status_timer.start(5000)
+
+        # Refresh stream and channel data every 30 seconds.
+        self.stream_refresh_timer = QTimer(self)
+        self.stream_refresh_timer.timeout.connect(self.refresh_stream_data)
+        self.stream_refresh_timer.start(30000)
 
         self.refresh_twitch_status()
 
@@ -505,6 +624,95 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(account_panel, 1)
 
+        # Twitch Stream Manager
+        stream_panel = QFrame()
+        stream_panel.setObjectName("Panel")
+        stream_layout = QVBoxLayout(stream_panel)
+        stream_layout.setContentsMargins(20, 18, 20, 18)
+        stream_layout.setSpacing(12)
+
+        stream_heading = QLabel("TWITCH STREAM MANAGER")
+        stream_heading.setStyleSheet(
+            "font-weight: bold; color: #d8b8f2;"
+        )
+        stream_layout.addWidget(stream_heading)
+
+        self.stream_status_label = QLabel("● STATUS WIRD GELADEN")
+        self.stream_status_label.setStyleSheet(
+            "color: #d6b66e; font-weight: bold;"
+        )
+        stream_layout.addWidget(self.stream_status_label)
+
+        self.stream_current_title_label = QLabel("Titel: Noch nicht geladen")
+        self.stream_current_title_label.setObjectName("Muted")
+        self.stream_current_title_label.setWordWrap(True)
+        stream_layout.addWidget(self.stream_current_title_label)
+
+        self.stream_current_category_label = QLabel("Kategorie: Noch nicht geladen")
+        self.stream_current_category_label.setObjectName("Muted")
+        stream_layout.addWidget(self.stream_current_category_label)
+
+        self.stream_last_updated_label = QLabel("Letzte Aktualisierung: Noch nicht erfolgt")
+        self.stream_last_updated_label.setObjectName("Muted")
+        stream_layout.addWidget(self.stream_last_updated_label)
+
+        title_caption = QLabel("NEUER STREAMTITEL")
+        title_caption.setObjectName("CardTitle")
+        stream_layout.addWidget(title_caption)
+
+        self.stream_title_input = QLineEdit()
+        self.stream_title_input.setPlaceholderText(
+            "Neuen Twitch-Streamtitel eingeben (max. 140 Zeichen)"
+        )
+        self.stream_title_input.setMaxLength(140)
+        self.stream_title_input.setMinimumHeight(40)
+        stream_layout.addWidget(self.stream_title_input)
+
+        category_caption = QLabel("TWITCH-KATEGORIE SUCHEN")
+        category_caption.setObjectName("CardTitle")
+        stream_layout.addWidget(category_caption)
+
+        category_row = QHBoxLayout()
+        self.category_search_input = QLineEdit()
+        self.category_search_input.setPlaceholderText(
+            "Zum Beispiel: Just Chatting, Minecraft, Tetris Effect"
+        )
+        self.category_search_input.setMinimumHeight(40)
+
+        self.category_search_button = QPushButton("SEARCH")
+        self.category_search_button.setObjectName("SecondaryButton")
+        self.category_search_button.clicked.connect(self.search_twitch_categories)
+
+        category_row.addWidget(self.category_search_input, 1)
+        category_row.addWidget(self.category_search_button)
+        stream_layout.addLayout(category_row)
+
+        self.category_combo = QComboBox()
+        self.category_combo.setMinimumHeight(40)
+        self.category_combo.setPlaceholderText("Kategorie auswählen")
+        stream_layout.addWidget(self.category_combo)
+
+        stream_actions = QHBoxLayout()
+        self.refresh_stream_button = QPushButton("REFRESH STREAM DATA")
+        self.refresh_stream_button.setObjectName("SecondaryButton")
+        self.refresh_stream_button.clicked.connect(self.refresh_stream_data)
+
+        self.save_title_button = QPushButton("SAVE TITLE")
+        self.save_title_button.setObjectName("ActionButton")
+        self.save_title_button.clicked.connect(self.save_stream_title)
+
+        self.save_category_button = QPushButton("SAVE CATEGORY")
+        self.save_category_button.setObjectName("ActionButton")
+        self.save_category_button.clicked.connect(self.save_stream_category)
+
+        stream_actions.addWidget(self.refresh_stream_button)
+        stream_actions.addStretch()
+        stream_actions.addWidget(self.save_title_button)
+        stream_actions.addWidget(self.save_category_button)
+        stream_layout.addLayout(stream_actions)
+
+        layout.addWidget(stream_panel)
+
         actions = QHBoxLayout()
 
         refresh_button = QPushButton("REFRESH ACCOUNTS")
@@ -523,6 +731,243 @@ class MainWindow(QMainWindow):
 
         self.render_twitch_accounts()
         return page
+
+    def refresh_stream_data(self):
+        if not self.twitch_accounts:
+            self.stream_status_label.setText("● KEIN TWITCH-ACCOUNT VERBUNDEN")
+            self.stream_status_label.setStyleSheet(
+                "color: #d6b66e; font-weight: bold;"
+            )
+            return
+
+        account = self.twitch_accounts[0]
+        user_id = str(account.get("user_id", ""))
+        if not user_id:
+            return
+
+        if self.channel_worker is not None and self.channel_worker.isRunning():
+            return
+
+        self.selected_twitch_user_id = user_id
+        self.stream_status_label.setText("● STREAMDATEN WERDEN GELADEN")
+        self.stream_status_label.setStyleSheet(
+            "color: #d6b66e; font-weight: bold;"
+        )
+
+        self.channel_worker = TwitchChannelWorker(user_id)
+        self.channel_worker.result_received.connect(self.update_stream_data)
+        self.channel_worker.request_failed.connect(self.handle_stream_error)
+        self.channel_worker.finished.connect(self.channel_worker_finished)
+        self.channel_worker.start()
+
+    def channel_worker_finished(self):
+        worker = self.channel_worker
+        if worker is not None:
+            worker.deleteLater()
+        self.channel_worker = None
+
+    def update_stream_data(self, channel, stream_data):
+        self.stream_last_updated_label.setText(
+            "Letzte Aktualisierung: "
+            + datetime.now().strftime("%d.%m.%Y um %H:%M:%S")
+        )
+        is_live = bool(stream_data.get("is_live"))
+        if is_live:
+            stream = stream_data.get("stream") or {}
+            self.stream_status_label.setText(
+                f"● LIVE – {stream.get('viewer_count', 0)} VIEWER"
+            )
+            self.stream_status_label.setStyleSheet(
+                "color: #80d6a0; font-weight: bold;"
+            )
+        else:
+            self.stream_status_label.setText("● OFFLINE")
+            self.stream_status_label.setStyleSheet(
+                "color: #d6b66e; font-weight: bold;"
+            )
+
+        current_title = channel.get("title", "")
+        current_category = channel.get("game_name", "")
+        self.stream_current_title_label.setText(
+            f"Aktueller Titel: {current_title or 'Nicht gesetzt'}"
+        )
+        self.stream_current_category_label.setText(
+            f"Aktuelle Kategorie: {current_category or 'Nicht gesetzt'}"
+        )
+
+        if not self.stream_title_input.hasFocus():
+            self.stream_title_input.setText(current_title)
+
+        current_game_id = str(channel.get("game_id", ""))
+        if current_game_id:
+            existing_index = self.category_combo.findData(current_game_id)
+            if existing_index < 0:
+                self.category_combo.insertItem(
+                    0,
+                    current_category or "Aktuelle Kategorie",
+                    current_game_id,
+                )
+                self.category_combo.setCurrentIndex(0)
+
+    def handle_stream_error(self, message):
+        self.stream_status_label.setText("● STREAMDATEN NICHT VERFÜGBAR")
+        self.stream_status_label.setStyleSheet(
+            "color: #e27d7d; font-weight: bold;"
+        )
+        self.stream_current_title_label.setText(message)
+
+    def search_twitch_categories(self):
+        query = self.category_search_input.text().strip()
+        if not query:
+            QMessageBox.information(
+                self, "Kategoriesuche", "Bitte gib einen Suchbegriff ein."
+            )
+            return
+
+        if not self.twitch_accounts:
+            QMessageBox.warning(
+                self, "Twitch Manager", "Verbinde zuerst einen Twitch-Account."
+            )
+            return
+
+        if self.category_worker is not None and self.category_worker.isRunning():
+            return
+
+        user_id = str(self.twitch_accounts[0].get("user_id", ""))
+        self.category_search_button.setEnabled(False)
+        self.category_search_button.setText("SEARCHING...")
+
+        self.category_worker = TwitchCategorySearchWorker(user_id, query)
+        self.category_worker.result_received.connect(
+            self.update_category_results
+        )
+        self.category_worker.request_failed.connect(
+            self.handle_category_search_error
+        )
+        self.category_worker.finished.connect(
+            self.category_worker_finished
+        )
+        self.category_worker.start()
+
+    def category_worker_finished(self):
+        worker = self.category_worker
+        if worker is not None:
+            worker.deleteLater()
+        self.category_worker = None
+        self.category_search_button.setEnabled(True)
+        self.category_search_button.setText("SEARCH")
+
+    def update_category_results(self, categories):
+        self.category_combo.clear()
+        if not categories:
+            QMessageBox.information(
+                self, "Kategoriesuche", "Keine passenden Twitch-Kategorien gefunden."
+            )
+            return
+
+        for category in categories:
+            name = category.get("name", "Unbekannte Kategorie")
+            category_id = str(category.get("id", ""))
+            if category_id:
+                self.category_combo.addItem(name, category_id)
+
+        if self.category_combo.count() == 0:
+            QMessageBox.information(
+                self, "Kategoriesuche", "Twitch lieferte keine gültigen Kategorien."
+            )
+
+    def handle_category_search_error(self, message):
+        QMessageBox.warning(self, "Kategoriesuche", message)
+
+    def save_stream_title(self):
+        new_title = self.stream_title_input.text().strip()
+        if not new_title:
+            QMessageBox.information(
+                self, "Twitch Stream Manager",
+                "Bitte gib zuerst einen Streamtitel ein."
+            )
+            return
+        self.save_stream_field({"title": new_title}, "title")
+
+    def save_stream_category(self):
+        selected_game_id = self.category_combo.currentData()
+        if not selected_game_id:
+            QMessageBox.information(
+                self, "Twitch Stream Manager",
+                "Bitte suche zuerst eine Kategorie und wähle sie aus."
+            )
+            return
+        self.save_stream_field(
+            {"game_id": str(selected_game_id)}, "category"
+        )
+
+    def save_stream_field(self, payload, field_name):
+        if not self.twitch_accounts:
+            QMessageBox.warning(
+                self, "Twitch Manager", "Verbinde zuerst einen Twitch-Account."
+            )
+            return
+
+        if (
+            self.channel_update_worker is not None
+            and self.channel_update_worker.isRunning()
+        ):
+            return
+
+        user_id = str(self.twitch_accounts[0].get("user_id", ""))
+        field_label = "Streamtitel" if field_name == "title" else "Kategorie"
+        confirmation = QMessageBox.question(
+            self,
+            f"{field_label} aktualisieren",
+            f"Möchtest du den {field_label} wirklich auf Twitch ändern?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirmation != QMessageBox.StandardButton.Yes:
+            return
+
+        self.save_title_button.setEnabled(False)
+        self.save_category_button.setEnabled(False)
+        if field_name == "title":
+            self.save_title_button.setText("SAVING...")
+        else:
+            self.save_category_button.setText("SAVING...")
+
+        self.channel_update_worker = TwitchChannelUpdateWorker(
+            user_id, payload
+        )
+        self.channel_update_worker.update_finished.connect(
+            self.handle_stream_update_result
+        )
+        self.channel_update_worker.finished.connect(
+            self.channel_update_worker_finished
+        )
+        self.channel_update_worker.start()
+
+    def handle_stream_update_result(self, success, message):
+        if success:
+            self.stream_status_label.setText("● ÄNDERUNG ERFOLGREICH GESPEICHERT")
+            self.stream_status_label.setStyleSheet(
+                "color: #80d6a0; font-weight: bold;"
+            )
+            QMessageBox.information(self, "Twitch Stream Manager", message)
+            self.refresh_stream_data()
+        else:
+            self.stream_status_label.setText("● ÄNDERUNG FEHLGESCHLAGEN")
+            self.stream_status_label.setStyleSheet(
+                "color: #e27d7d; font-weight: bold;"
+            )
+            QMessageBox.warning(self, "Twitch Stream Manager", message)
+
+    def channel_update_worker_finished(self):
+        worker = self.channel_update_worker
+        if worker is not None:
+            worker.deleteLater()
+        self.channel_update_worker = None
+        self.save_title_button.setEnabled(True)
+        self.save_category_button.setEnabled(True)
+        self.save_title_button.setText("SAVE TITLE")
+        self.save_category_button.setText("SAVE CATEGORY")
 
     def render_twitch_accounts(self):
 
@@ -608,11 +1053,70 @@ class MainWindow(QMainWindow):
                 "color: #80d6a0; font-weight: bold;"
             )
 
+            # Token status is based on the expiry timestamp supplied by the backend.
+            expires_at = account.get("expires_at")
+            last_refreshed_at = account.get("last_refreshed_at")
+
+            if expires_at:
+                try:
+                    remaining_seconds = int(expires_at) - int(time.time())
+                except (TypeError, ValueError):
+                    remaining_seconds = None
+
+                if remaining_seconds is None:
+                    token_text = "● TOKENSTATUS UNBEKANNT"
+                    token_color = "#d6b66e"
+                    expiry_text = "Ablaufzeitpunkt ist ungültig"
+                elif remaining_seconds <= 0:
+                    token_text = "● TOKEN ABGELAUFEN"
+                    token_color = "#e27d7d"
+                    expiry_text = "Erneute Anmeldung möglicherweise erforderlich"
+                elif remaining_seconds <= 300:
+                    token_text = "● REFRESH FÄLLIG"
+                    token_color = "#d6b66e"
+                    expiry_text = "Token läuft innerhalb der nächsten 5 Minuten ab"
+                else:
+                    token_text = "● TOKEN GÜLTIG"
+                    token_color = "#80d6a0"
+                    expiry_text = (
+                        "Token läuft ab: "
+                        f"{datetime.fromtimestamp(int(expires_at)).strftime('%d.%m.%Y um %H:%M')}"
+                    )
+            else:
+                token_text = "● TOKENSTATUS UNBEKANNT"
+                token_color = "#d6b66e"
+                expiry_text = "Ablaufzeitpunkt nicht verfügbar"
+
+            token_status_label = QLabel(token_text)
+            token_status_label.setStyleSheet(
+                f"color: {token_color}; font-weight: bold;"
+            )
+
+            token_expiry_label = QLabel(expiry_text)
+            token_expiry_label.setObjectName("Muted")
+
+            if last_refreshed_at:
+                try:
+                    refresh_text = (
+                        "Letzter Refresh: "
+                        f"{datetime.fromtimestamp(int(last_refreshed_at)).strftime('%d.%m.%Y um %H:%M:%S')}"
+                    )
+                except (TypeError, ValueError, OSError):
+                    refresh_text = "Letzter Refresh: Zeitstempel ungültig"
+            else:
+                refresh_text = "Letzter Refresh: Noch nicht durchgeführt"
+
+            last_refresh_label = QLabel(refresh_text)
+            last_refresh_label.setObjectName("Muted")
+
             information.addWidget(name_label)
             information.addWidget(login_label)
             information.addWidget(id_label)
             information.addWidget(connected_label)
             information.addWidget(status_label)
+            information.addWidget(token_status_label)
+            information.addWidget(token_expiry_label)
+            information.addWidget(last_refresh_label)
 
             card_layout.addWidget(avatar_label)
             image_url = account.get("profile_image_url")
@@ -1060,10 +1564,12 @@ class MainWindow(QMainWindow):
         )
 
         self.render_twitch_accounts()
+        self.refresh_stream_data()
 
     def closeEvent(self, event):
 
         self.status_timer.stop()
+        self.stream_refresh_timer.stop()
 
         if self.status_worker is not None:
             if self.status_worker.isRunning():
@@ -1072,6 +1578,14 @@ class MainWindow(QMainWindow):
         if self.disconnect_worker is not None:
             if self.disconnect_worker.isRunning():
                 self.disconnect_worker.wait(5500)
+
+        for worker in (
+            self.channel_worker,
+            self.category_worker,
+            self.channel_update_worker,
+        ):
+            if worker is not None and worker.isRunning():
+                worker.wait(5500)
 
         event.accept()
 

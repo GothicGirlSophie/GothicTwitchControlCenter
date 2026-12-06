@@ -1,5 +1,6 @@
-
 import json
+import time
+
 import keyring
 
 
@@ -59,7 +60,59 @@ def get_account(user_id: str) -> dict | None:
     if not data:
         return None
 
-    return json.loads(data)
+    try:
+        account = json.loads(data)
+    except json.JSONDecodeError:
+        return None
+
+    return account if isinstance(account, dict) else None
+
+
+def update_account_tokens(user_id: str, token_data: dict) -> dict:
+    """
+    Replace stored Twitch tokens while preserving account metadata.
+
+    Twitch may rotate the refresh token. Therefore, the returned refresh
+    token is saved together with the new access token in one keyring write.
+    """
+    account = get_account(user_id)
+
+    if account is None:
+        raise KeyError(f"Twitch account {user_id} is not stored.")
+
+    access_token = token_data.get("access_token")
+    refresh_token = token_data.get("refresh_token")
+    expires_in = token_data.get("expires_in")
+
+    if not access_token or not refresh_token:
+        raise ValueError(
+            "Twitch refresh response must contain access and refresh tokens."
+        )
+
+    if not isinstance(expires_in, (int, float)) or expires_in <= 0:
+        raise ValueError(
+            "Twitch refresh response contains an invalid expires_in value."
+        )
+
+    account["access_token"] = access_token
+    account["refresh_token"] = refresh_token
+    account["expires_in"] = int(expires_in)
+    account["expires_at"] = int(time.time()) + int(expires_in)
+
+    if "scope" in token_data:
+        account["scopes"] = token_data["scope"]
+
+    if "token_type" in token_data:
+        account["token_type"] = token_data["token_type"]
+
+    # One credential-store write replaces the old token pair together.
+    keyring.set_password(
+        SERVICE_NAME,
+        user_id,
+        json.dumps(account),
+    )
+
+    return account
 
 
 def get_accounts() -> list[dict]:

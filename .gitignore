@@ -8,3 +8,6 @@ __pycache__/
 dist/
 build/
 *.db
+
+# Alte Sicherungsdateien
+überreste/
