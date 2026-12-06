@@ -3,9 +3,8 @@ import sys
 import httpx
 
 from PySide6.QtCore import Qt, QTimer, QThread, Signal, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
-    QApplication,
     QMainWindow,
     QWidget,
     QVBoxLayout,
@@ -15,6 +14,8 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QStackedWidget,
+    QMessageBox,
+    QScrollArea,
 )
 
 
@@ -135,6 +136,7 @@ QPushButton#SecondaryButton:hover {
 """
 
 
+
 class StatusWorker(QThread):
     """Fetch Twitch connection status without blocking the UI."""
 
@@ -147,14 +149,80 @@ class StatusWorker(QThread):
                 f"{API_BASE_URL}/auth/twitch/status",
                 timeout=3.0,
             )
-
             response.raise_for_status()
-
             self.status_received.emit(response.json())
 
         except httpx.HTTPError:
             self.request_failed.emit(
                 "Backend nicht erreichbar"
+            )
+
+
+
+class AvatarWorker(QThread):
+    """Download a Twitch profile image without blocking the UI."""
+
+    image_received = Signal(bytes)
+    download_failed = Signal(str)
+
+    def __init__(self, image_url):
+        super().__init__()
+        self.image_url = image_url
+
+    def run(self):
+        try:
+            response = httpx.get(
+                self.image_url,
+                timeout=10.0,
+                follow_redirects=True,
+                headers={"User-Agent": "GothicTwitchControlCenter/1.0"},
+            )
+            response.raise_for_status()
+
+            content_type = response.headers.get("content-type", "")
+            if not content_type.startswith("image/"):
+                raise ValueError("Twitch lieferte keine Bilddatei.")
+
+            self.image_received.emit(response.content)
+
+        except (httpx.HTTPError, ValueError) as exc:
+            self.download_failed.emit(str(exc))
+
+
+
+class DisconnectWorker(QThread):
+    """Disconnect a Twitch account without blocking the UI."""
+
+    finished_result = Signal(bool, str)
+
+    def __init__(self, user_id):
+        super().__init__()
+        self.user_id = user_id
+
+    def run(self):
+        try:
+            response = httpx.delete(
+                f"{API_BASE_URL}/auth/twitch/accounts/{self.user_id}",
+                timeout=5.0,
+            )
+
+            response.raise_for_status()
+
+            self.finished_result.emit(
+                True,
+                "Twitch-Account wurde lokal getrennt."
+            )
+
+        except httpx.HTTPStatusError as exc:
+            self.finished_result.emit(
+                False,
+                f"Backend-Fehler: HTTP {exc.response.status_code}"
+            )
+
+        except httpx.HTTPError:
+            self.finished_result.emit(
+                False,
+                "Backend nicht erreichbar."
             )
 
 
@@ -205,7 +273,9 @@ class MainWindow(QMainWindow):
         self.pages = {}
 
         self.status_worker = None
+        self.disconnect_worker = None
         self.twitch_accounts = []
+        self.avatar_workers = []
 
         self.setup_ui()
 
@@ -350,6 +420,10 @@ class MainWindow(QMainWindow):
 
             if module == "Dashboard":
                 page = self.create_dashboard()
+
+            elif module == "Twitch Manager":
+                page = self.create_twitch_manager()
+
             else:
                 page = self.create_module_page(module)
 
@@ -369,6 +443,303 @@ class MainWindow(QMainWindow):
             button.setChecked(
                 page_name in button.text()
             )
+
+    def create_twitch_manager(self):
+
+        page = QWidget()
+
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(30, 25, 30, 25)
+        layout.setSpacing(20)
+
+        heading = QLabel("Twitch Manager")
+        heading.setObjectName("PageTitle")
+
+        description = QLabel(
+            "Verwalte deine verbundenen Twitch-Accounts."
+        )
+        description.setObjectName("Muted")
+
+        layout.addWidget(heading)
+        layout.addWidget(description)
+
+        overview = QFrame()
+        overview.setObjectName("Panel")
+
+        overview_layout = QVBoxLayout(overview)
+        overview_layout.setContentsMargins(20, 18, 20, 18)
+
+        self.account_count_label = QLabel(
+            "VERBUNDENE ACCOUNTS: 0"
+        )
+        self.account_count_label.setStyleSheet(
+            "font-weight: bold; color: #d8b8f2;"
+        )
+        overview_layout.addWidget(self.account_count_label)
+
+        layout.addWidget(overview)
+
+        account_panel = QFrame()
+        account_panel.setObjectName("Panel")
+
+        account_panel_layout = QVBoxLayout(account_panel)
+        account_panel_layout.setContentsMargins(20, 20, 20, 20)
+
+        account_title = QLabel("DEINE TWITCH ACCOUNTS")
+        account_title.setStyleSheet(
+            "font-weight: bold; color: #d8b8f2;"
+        )
+        account_panel_layout.addWidget(account_title)
+
+        self.account_scroll = QScrollArea()
+        self.account_scroll.setWidgetResizable(True)
+        self.account_scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        self.account_list_widget = QWidget()
+        self.account_list_layout = QVBoxLayout(self.account_list_widget)
+        self.account_list_layout.setContentsMargins(0, 10, 0, 0)
+        self.account_list_layout.setSpacing(12)
+
+        self.account_scroll.setWidget(self.account_list_widget)
+        account_panel_layout.addWidget(self.account_scroll, 1)
+
+        layout.addWidget(account_panel, 1)
+
+        actions = QHBoxLayout()
+
+        refresh_button = QPushButton("REFRESH ACCOUNTS")
+        refresh_button.setObjectName("SecondaryButton")
+        refresh_button.clicked.connect(self.refresh_twitch_status)
+
+        connect_button = QPushButton("ADD TWITCH ACCOUNT")
+        connect_button.setObjectName("ActionButton")
+        connect_button.clicked.connect(self.connect_twitch)
+
+        actions.addWidget(refresh_button)
+        actions.addWidget(connect_button)
+        actions.addStretch()
+
+        layout.addLayout(actions)
+
+        self.render_twitch_accounts()
+        return page
+
+    def render_twitch_accounts(self):
+
+        if not hasattr(self, "account_list_layout"):
+            return
+
+        while self.account_list_layout.count():
+            item = self.account_list_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        accounts = getattr(self, "twitch_accounts", [])
+
+        self.account_count_label.setText(
+            f"VERBUNDENE ACCOUNTS: {len(accounts)}"
+        )
+
+        if not accounts:
+            empty_label = QLabel(
+                "Noch keine Twitch-Accounts verbunden."
+            )
+            empty_label.setObjectName("Muted")
+            self.account_list_layout.addWidget(empty_label)
+            self.account_list_layout.addStretch()
+            return
+
+        for account in accounts:
+            user_id = str(account.get("user_id", ""))
+            display_name = account.get(
+                "display_name",
+                account.get("login", "Twitch Account"),
+            )
+            login = account.get("login", "unknown")
+
+            card = QFrame()
+            card.setObjectName("Panel")
+
+            card_layout = QHBoxLayout(card)
+            card_layout.setContentsMargins(18, 15, 18, 15)
+            card_layout.setSpacing(16)
+
+            avatar_label = QLabel("G")
+            avatar_label.setFixedSize(64, 64)
+            avatar_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            avatar_label.setStyleSheet(
+                "background-color: #30203f;"
+                "color: #e8cfff;"
+                "border: 1px solid #68477f;"
+                "border-radius: 32px;"
+                "font-size: 22pt;"
+                "font-weight: bold;"
+            )
+
+            information = QVBoxLayout()
+            information.setSpacing(4)
+
+            name_label = QLabel(display_name)
+            name_label.setObjectName("AccountName")
+
+            login_label = QLabel(f"@{login}")
+            login_label.setObjectName("Muted")
+
+            id_label = QLabel(f"User ID: {user_id}")
+            id_label.setObjectName("Muted")
+
+            connected_at = account.get("connected_at")
+            if connected_at:
+                from datetime import datetime
+                connected_text = datetime.fromtimestamp(
+                    connected_at
+                ).strftime("%d.%m.%Y um %H:%M")
+            else:
+                connected_text = "Verbindungszeitpunkt nicht verfügbar"
+
+            connected_label = QLabel(
+                f"Verbunden seit: {connected_text}"
+            )
+            connected_label.setObjectName("Muted")
+
+            status_label = QLabel("● CONNECTED")
+            status_label.setStyleSheet(
+                "color: #80d6a0; font-weight: bold;"
+            )
+
+            information.addWidget(name_label)
+            information.addWidget(login_label)
+            information.addWidget(id_label)
+            information.addWidget(connected_label)
+            information.addWidget(status_label)
+
+            card_layout.addWidget(avatar_label)
+            image_url = account.get("profile_image_url")
+            if image_url:
+                worker = AvatarWorker(image_url)
+                worker.image_received.connect(
+                    lambda image_data, label=avatar_label:
+                    self.handle_avatar_image(image_data, label)
+                )
+                worker.download_failed.connect(
+                    lambda error, label=avatar_label:
+                    label.setToolTip(
+                        f"Profilbild konnte nicht geladen werden: {error}"
+                    )
+                )
+                worker.finished.connect(
+                    lambda current_worker=worker:
+                    self.cleanup_avatar_worker(current_worker)
+                )
+                self.avatar_workers.append(worker)
+                worker.start()
+
+            disconnect_button = QPushButton("DISCONNECT")
+            disconnect_button.setObjectName("SecondaryButton")
+            disconnect_button.clicked.connect(
+                lambda checked=False, uid=user_id:
+                self.disconnect_twitch_account(uid)
+            )
+
+            card_layout.addLayout(information, 1)
+            card_layout.addWidget(disconnect_button)
+
+            self.account_list_layout.addWidget(card)
+
+        self.account_list_layout.addStretch()
+
+    def handle_avatar_image(self, image_data, avatar_label):
+
+        pixmap = QPixmap()
+
+        if pixmap.loadFromData(image_data):
+            avatar_label.setPixmap(
+                pixmap.scaled(
+                    64,
+                    64,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+            avatar_label.setText("")
+
+    def cleanup_avatar_worker(self, worker):
+
+        if worker in self.avatar_workers:
+            self.avatar_workers.remove(worker)
+
+        worker.deleteLater()
+
+    def disconnect_twitch_account(self, user_id):
+
+        account = next(
+            (
+                item for item in self.twitch_accounts
+                if str(item.get("user_id")) == str(user_id)
+            ),
+            None,
+        )
+
+        if account is None:
+            return
+
+        display_name = account.get(
+            "display_name",
+            account.get("login", "Twitch Account"),
+        )
+
+        confirmation = QMessageBox.question(
+            self,
+            "Twitch Account trennen",
+            (
+                f"Möchtest du {display_name} wirklich trennen?\\n\\n"
+                "Die lokal gespeicherten Zugangsdaten werden gelöscht. "
+                "Die Berechtigung bei Twitch wird dabei nicht widerrufen."
+            ),
+            QMessageBox.StandardButton.Yes
+            | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+
+        if confirmation != QMessageBox.StandardButton.Yes:
+            return
+
+        if self.disconnect_worker is not None:
+            if self.disconnect_worker.isRunning():
+                return
+
+        self.disconnect_worker = DisconnectWorker(str(user_id))
+        self.disconnect_worker.finished_result.connect(
+            self.handle_disconnect_result
+        )
+        self.disconnect_worker.finished.connect(
+            self.disconnect_worker_finished
+        )
+        self.disconnect_worker.start()
+
+    def handle_disconnect_result(self, success, message):
+
+        if success:
+            QMessageBox.information(
+                self,
+                "Twitch Manager",
+                message,
+            )
+            self.refresh_twitch_status()
+        else:
+            QMessageBox.warning(
+                self,
+                "Twitch Manager",
+                message,
+            )
+
+    def disconnect_worker_finished(self):
+
+        worker = self.disconnect_worker
+        if worker is not None:
+            worker.deleteLater()
+        self.disconnect_worker = None
 
     def create_module_page(self, module_name):
 
@@ -658,6 +1029,7 @@ class MainWindow(QMainWindow):
                 "CONNECT TWITCH"
             )
 
+            self.render_twitch_accounts()
             return
 
         account = self.twitch_accounts[0]
@@ -687,6 +1059,8 @@ class MainWindow(QMainWindow):
             "CONNECT ANOTHER ACCOUNT"
         )
 
+        self.render_twitch_accounts()
+
     def closeEvent(self, event):
 
         self.status_timer.stop()
@@ -694,6 +1068,10 @@ class MainWindow(QMainWindow):
         if self.status_worker is not None:
             if self.status_worker.isRunning():
                 self.status_worker.wait(3500)
+
+        if self.disconnect_worker is not None:
+            if self.disconnect_worker.isRunning():
+                self.disconnect_worker.wait(5500)
 
         event.accept()
 

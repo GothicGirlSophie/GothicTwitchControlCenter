@@ -16,8 +16,8 @@ from gothic_twitch.twitch.oauth import (
 from gothic_twitch.twitch.accounts import (
     save_account,
     get_accounts,
+    remove_account,
 )
-
 
 # ---------------------------------------------------------
 # LOGGING
@@ -97,6 +97,39 @@ async def twitch_account_status():
     return {
         "connected": len(public_accounts) > 0,
         "accounts": public_accounts,
+    }
+
+# ---------------------------------------------------------
+# TWITCH ACCOUNT DISCONNECT
+# ---------------------------------------------------------
+
+@app.delete("/auth/twitch/accounts/{user_id}")
+async def disconnect_twitch_account(user_id: str):
+
+    accounts = get_accounts()
+
+    account_exists = any(
+        account.get("user_id") == user_id
+        for account in accounts
+    )
+
+    if not account_exists:
+        raise HTTPException(
+            status_code=404,
+            detail="Twitch account not found.",
+        )
+
+    remove_account(user_id)
+
+    logger.info(
+        "Twitch account disconnected locally: %s",
+        user_id,
+    )
+
+    return {
+        "success": True,
+        "message": "Twitch account disconnected.",
+        "user_id": user_id,
     }
 
 # ---------------------------------------------------------
